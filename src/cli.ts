@@ -7,15 +7,323 @@ import {
   syncPendingAcquisitionsToOpcOs,
   syncTracesToDataAnalysis,
 } from "./bridge.ts";
-import { createGtmStore, repurposeContent } from "./growth.ts";
+import { buildUtmUrl, createGtmStore, repurposeContent } from "./growth.ts";
 import { auditLicenseMatrix, generateCompliancePack } from "./legal.ts";
 import {
   findManifestByProductOrSlug,
   getDefaultRepoLicenseMatrix,
+  loadLeadMagnets,
+  loadProductManifests,
+  type LeadMagnetConfig,
+  type ProductManifest,
   type RepoLicenseInput,
 } from "./manifests.ts";
 import { createGtmServer, DEFAULT_HOST, DEFAULT_PORT } from "./server.ts";
-import { buildStaticSite } from "./storefront.ts";
+import {
+  buildStaticSite,
+  renderPortfolioHub,
+  renderProductLandingPage,
+  sanitizeUrl,
+} from "./storefront.ts";
+
+export interface DoctorOptions {
+  dbPath?: string;
+  manifestsDir?: string;
+  licenseFile?: string;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  command: "doctor";
+  nodeVersion: string;
+  manifestsCount: number;
+  leadMagnetsCount: number;
+  licenseAuditOk: boolean;
+  licenseCleanCount: number;
+  licenseFlaggedCount: number;
+  sqliteOk: boolean;
+  htmlSafetyOk: boolean;
+  warnings: string[];
+}
+
+export function inspectLandingPageHtmlSafety(
+  html: string,
+  slug: string,
+): { ok: boolean; issues: string[] } {
+  const issues: string[] = [];
+
+  if (/(?:href|src|action)\s*=\s*(?:["']\s*)?javascript\s*:/i.test(html)) {
+    issues.push(`Landing page "${slug}" contains an unescaped javascript: link`);
+  }
+
+  const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
+  if (!html.includes("<title>") || !titleMatch || titleMatch[1].trim().length === 0) {
+    issues.push(`Landing page "${slug}" is missing a non-empty <title> element`);
+  }
+
+  const metaDescMatch = html.match(
+    /<meta\s+name="description"\s+content="([^"]*)"/i,
+  );
+  if (
+    !html.includes('<meta name="description"') ||
+    !metaDescMatch ||
+    metaDescMatch[1].trim().length === 0
+  ) {
+    issues.push(
+      `Landing page "${slug}" is missing a non-empty <meta name="description"> tag`,
+    );
+  }
+
+  return {
+    ok: issues.length === 0,
+    issues,
+  };
+}
+
+export function runDoctor(options?: DoctorOptions): DoctorReport {
+  const warnings: string[] = [];
+  const nodeVersion = process.version;
+
+  const versionMatch = nodeVersion.match(/^v(\d+)\.(\d+)/);
+  if (versionMatch) {
+    const major = Number(versionMatch[1]);
+    const minor = Number(versionMatch[2]);
+    if (major < 22 || (major === 22 && minor < 6)) {
+      warnings.push(
+        `Node.js ${nodeVersion} detected; opc-gtm-kit recommends >=22.6.0 for native TypeScript and node:sqlite.`,
+      );
+    }
+  }
+
+  let manifests: ProductManifest[] = [];
+  let leadMagnets: LeadMagnetConfig[] = [];
+  let manifestsOk = true;
+
+  try {
+    manifests = options?.manifestsDir
+      ? loadProductManifests(options.manifestsDir)
+      : loadProductManifests();
+    if (manifests.length === 0) {
+      manifestsOk = false;
+      warnings.push("No product manifests found.");
+    }
+
+    const seenSlugs = new Set<string>();
+    for (const m of manifests) {
+      if (seenSlugs.has(m.slug)) {
+        manifestsOk = false;
+        warnings.push(`Duplicate product manifest slug detected: "${m.slug}".`);
+      }
+      seenSlugs.add(m.slug);
+
+      for (const [linkKey, rawUrl] of Object.entries(m.links)) {
+        if (sanitizeUrl(rawUrl) === "#") {
+          manifestsOk = false;
+          warnings.push(
+            `Manifest "${m.slug}" has unsafe or invalid ${linkKey}: "${rawUrl}".`,
+          );
+        }
+      }
+
+      try {
+        buildUtmUrl(m.links.homeUrl, {
+          source: "x",
+          medium: "social",
+          campaign: `doctor_${m.slug}`,
+        });
+      } catch (err) {
+        manifestsOk = false;
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(
+          `Manifest "${m.slug}" homeUrl failed UTM sanity check: ${msg}`,
+        );
+      }
+
+      if (m.distribution === "chrome_extension") {
+        for (const perm of m.permissions) {
+          if (
+            !m.permissionJustifications[perm] ||
+            m.permissionJustifications[perm].trim().length === 0
+          ) {
+            warnings.push(
+              `Chrome extension manifest "${m.slug}" is missing explicit permissionJustification for "${perm}".`,
+            );
+          }
+        }
+      }
+    }
+  } catch (err) {
+    manifestsOk = false;
+    const msg = err instanceof Error ? err.message : String(err);
+    warnings.push(`Product manifest validation failed: ${msg}`);
+  }
+
+  try {
+    leadMagnets = options?.manifestsDir
+      ? loadLeadMagnets(options.manifestsDir)
+      : loadLeadMagnets();
+
+    const validProductSlugs = new Set(manifests.map((m) => m.slug));
+    for (const lm of leadMagnets) {
+      if (manifests.length > 0 && !validProductSlugs.has(lm.targetProductSlug)) {
+        manifestsOk = false;
+        warnings.push(
+          `Lead magnet "${lm.slug}" targets unknown product slug "${lm.targetProductSlug}".`,
+        );
+      }
+      if (sanitizeUrl(lm.siteUrl) === "#" || sanitizeUrl(lm.repoUrl) === "#") {
+        manifestsOk = false;
+        warnings.push(
+          `Lead magnet "${lm.slug}" contains unsafe or invalid siteUrl/repoUrl.`,
+        );
+      }
+      try {
+        buildUtmUrl(lm.siteUrl, {
+          source: lm.slug,
+          medium: "banner",
+          campaign: lm.utmCampaign,
+        });
+      } catch (err) {
+        manifestsOk = false;
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(
+          `Lead magnet "${lm.slug}" failed UTM sanity check: ${msg}`,
+        );
+      }
+    }
+  } catch (err) {
+    manifestsOk = false;
+    const msg = err instanceof Error ? err.message : String(err);
+    warnings.push(`Lead magnet validation failed: ${msg}`);
+  }
+
+  let licenseAuditOk = false;
+  let licenseCleanCount = 0;
+  let licenseFlaggedCount = 0;
+
+  try {
+    let repoMatrix: RepoLicenseInput[];
+    if (options?.licenseFile) {
+      const raw = JSON.parse(
+        readFileSync(resolve(options.licenseFile), "utf8"),
+      ) as unknown;
+      if (!Array.isArray(raw)) {
+        throw new Error(
+          "--license-file must point to a JSON array of repo license entries",
+        );
+      }
+      repoMatrix = raw as RepoLicenseInput[];
+    } else {
+      repoMatrix = options?.manifestsDir
+        ? getDefaultRepoLicenseMatrix(options.manifestsDir)
+        : getDefaultRepoLicenseMatrix();
+    }
+
+    const licenseReport = auditLicenseMatrix(repoMatrix);
+    licenseAuditOk = licenseReport.ok;
+    licenseCleanCount = licenseReport.findings.filter(
+      (f) => f.status === "pass",
+    ).length;
+    licenseFlaggedCount = licenseReport.findings.filter(
+      (f) => f.status !== "pass",
+    ).length;
+
+    for (const finding of licenseReport.findings) {
+      if (finding.status !== "pass") {
+        for (const issue of finding.issues) {
+          warnings.push(`[license:${finding.status}] ${finding.repo}: ${issue}`);
+        }
+      }
+    }
+  } catch (err) {
+    licenseAuditOk = false;
+    const msg = err instanceof Error ? err.message : String(err);
+    warnings.push(`License matrix audit failed: ${msg}`);
+  }
+
+  let sqliteOk = false;
+  try {
+    const store = createGtmStore({
+      dbPath: options?.dbPath,
+      manifestsDir: options?.manifestsDir,
+    });
+    try {
+      const row = store.db.prepare("SELECT 1 AS ready").get() as
+        | { ready?: number }
+        | undefined;
+      const summary = store.summary();
+      sqliteOk =
+        row?.ready === 1 &&
+        typeof summary.totalAcquisitions === "number" &&
+        typeof summary.totalWaitlist === "number";
+      if (!sqliteOk) {
+        warnings.push(
+          "SQLite store readiness check returned unexpected query result.",
+        );
+      }
+    } finally {
+      store.close();
+    }
+  } catch (err) {
+    sqliteOk = false;
+    const msg = err instanceof Error ? err.message : String(err);
+    warnings.push(`SQLite store readiness failed: ${msg}`);
+  }
+
+  let htmlSafetyOk = manifests.length > 0;
+  for (const manifest of manifests) {
+    try {
+      const html = renderProductLandingPage(manifest, {
+        channel: "hackernews",
+        campaign: `doctor_${manifest.slug}`,
+      });
+      const safety = inspectLandingPageHtmlSafety(html, manifest.slug);
+      if (!safety.ok) {
+        htmlSafetyOk = false;
+        warnings.push(...safety.issues);
+      }
+    } catch (err) {
+      htmlSafetyOk = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      warnings.push(`Landing page render failed for "${manifest.slug}": ${msg}`);
+    }
+  }
+
+  if (manifests.length > 0) {
+    try {
+      const hubHtml = renderPortfolioHub(manifests, leadMagnets);
+      if (/(?:href|src|action)\s*=\s*(?:["']\s*)?javascript\s*:/i.test(hubHtml)) {
+        htmlSafetyOk = false;
+        warnings.push("Portfolio hub HTML contains an unescaped javascript: link");
+      }
+    } catch (err) {
+      htmlSafetyOk = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      warnings.push(`Portfolio hub render failed: ${msg}`);
+    }
+  }
+
+  const ok =
+    manifestsOk &&
+    manifests.length > 0 &&
+    licenseAuditOk &&
+    sqliteOk &&
+    htmlSafetyOk;
+
+  return {
+    ok,
+    command: "doctor",
+    nodeVersion,
+    manifestsCount: manifests.length,
+    leadMagnetsCount: leadMagnets.length,
+    licenseAuditOk,
+    licenseCleanCount,
+    licenseFlaggedCount,
+    sqliteOk,
+    htmlSafetyOk,
+    warnings,
+  };
+}
 
 const HELP_TEXT = `opc-gtm-kit v0.1.0 — Zero-dependency GTM toolkit for One-Person Companies
 
@@ -32,6 +340,7 @@ Commands:
   waitlist         Join or list privacy-safe waitlist subscribers & D0/D3 drip drafts
   summary          Display GTM acquisition, channel attribution, waitlist & drip funnel summary
   sync             Sync acquisitions to opc-os and/or 17-column traces to data_analysis
+  doctor           Validate manifests, SPDX license hygiene, SQLite health & storefront SEO/HTML safety
 
 Examples:
   node src/cli.ts serve --port 52332
@@ -43,6 +352,7 @@ Examples:
   node src/cli.ts waitlist --email maker@example.com --product PageLens --channel hackernews
   node src/cli.ts summary
   node src/cli.ts sync --target all
+  node src/cli.ts doctor --db ./data/gtm.db
 `;
 
 export async function runCli(
@@ -497,6 +807,38 @@ export async function runCli(
         store.close();
       }
       return 0;
+    }
+
+    if (command === "doctor") {
+      const { values } = parseArgs({
+        args: restArgs,
+        options: {
+          db: { type: "string" },
+          "manifests-dir": { type: "string" },
+          "license-file": { type: "string" },
+        },
+        strict: false,
+      });
+
+      const report = runDoctor({
+        dbPath:
+          typeof values.db === "string" && values.db.trim()
+            ? values.db.trim()
+            : undefined,
+        manifestsDir:
+          typeof values["manifests-dir"] === "string" &&
+          values["manifests-dir"].trim()
+            ? resolve(values["manifests-dir"].trim())
+            : undefined,
+        licenseFile:
+          typeof values["license-file"] === "string" &&
+          values["license-file"].trim()
+            ? resolve(values["license-file"].trim())
+            : undefined,
+      });
+
+      io.stdout(JSON.stringify(report, null, 2));
+      return report.ok ? 0 : 1;
     }
 
     io.stderr(`Unknown command "${command}". Run "opc-gtm --help" for usage.`);
