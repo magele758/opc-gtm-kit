@@ -14,6 +14,7 @@ import {
 export interface LandingPageOptions {
   checkoutBaseUrl?: string;
   apiBaseUrl?: string;
+  baseUrl?: string;
   channel?: string;
   campaign?: string;
   brandName?: string;
@@ -60,6 +61,40 @@ export function escapeHtml(value: string): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+export function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+export function resolveSiteBaseUrl(rawBaseUrl?: string): string {
+  const defaultOrigin = "https://opc.example.com";
+  const candidate =
+    rawBaseUrl?.trim() || process.env.OPC_SITE_URL?.trim() || defaultOrigin;
+
+  if (candidate.startsWith("/") && !candidate.startsWith("//")) {
+    return candidate
+      .replace(/[\r\n]+/g, "")
+      .replace(/\/+/g, "/")
+      .replace(/\/+$/, "");
+  }
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      const cleanPath = parsed.pathname.replace(/\/+/g, "/").replace(/\/+$/, "");
+      return `${parsed.origin}${cleanPath}`;
+    }
+  } catch {
+    // Fall back to default origin
+  }
+
+  return defaultOrigin;
 }
 
 export function sanitizeUrl(rawUrl: string): string {
@@ -457,13 +492,29 @@ export function renderProductLandingPage(
     defaultCampaign: options?.campaign || "",
   });
 
+  const pageTitle = `${manifest.displayName} — ${manifest.tagline}`;
+  const pageDescription = manifest.outcome;
+  const canonicalCandidate = options?.baseUrl
+    ? `${resolveSiteBaseUrl(options.baseUrl)}/${encodeURIComponent(manifest.slug)}/`
+    : sanitizeUrl(manifest.links.homeUrl);
+  const ogUrlMeta =
+    canonicalCandidate.startsWith("http://") || canonicalCandidate.startsWith("https://")
+      ? `\n  <meta property="og:url" content="${escapeHtml(canonicalCandidate)}" />`
+      : "";
+
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtml(manifest.displayName)} — ${escapeHtml(manifest.tagline)}</title>
-  <meta name="description" content="${escapeHtml(manifest.outcome)}" />
+  <title>${escapeHtml(pageTitle)}</title>
+  <meta name="description" content="${escapeHtml(pageDescription)}" />
+  <meta property="og:title" content="${escapeHtml(pageTitle)}" />
+  <meta property="og:description" content="${escapeHtml(pageDescription)}" />
+  <meta property="og:type" content="website" />${ogUrlMeta}
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="${escapeHtml(pageTitle)}" />
+  <meta name="twitter:description" content="${escapeHtml(pageDescription)}" />
   <style>${SHARED_STYLES}</style>
 </head>
 <body>
@@ -716,12 +767,27 @@ export function renderPortfolioHub(
     })
     .join("\n");
 
+  const hubTitle = `${brandName} — Local-First & Open-Core Product Matrix`;
+  const hubDescription = `Every tool in the ${brandName} portfolio runs local-first with transparent free tiers, cryptographic offline Pro licensing, and zero ad-tech surveillance.`;
+  const hubCanonicalCandidate = `${resolveSiteBaseUrl(options?.baseUrl)}/`;
+  const hubOgUrlMeta =
+    hubCanonicalCandidate.startsWith("http://") || hubCanonicalCandidate.startsWith("https://")
+      ? `\n  <meta property="og:url" content="${escapeHtml(hubCanonicalCandidate)}" />`
+      : "";
+
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtml(brandName)} — Local-First &amp; Open-Core Product Matrix</title>
+  <title>${escapeHtml(hubTitle)}</title>
+  <meta name="description" content="${escapeHtml(hubDescription)}" />
+  <meta property="og:title" content="${escapeHtml(hubTitle)}" />
+  <meta property="og:description" content="${escapeHtml(hubDescription)}" />
+  <meta property="og:type" content="website" />${hubOgUrlMeta}
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="${escapeHtml(hubTitle)}" />
+  <meta name="twitter:description" content="${escapeHtml(hubDescription)}" />
   <style>${SHARED_STYLES}</style>
 </head>
 <body>
@@ -952,6 +1018,34 @@ export function renderMarkdownPageHtml(
 </html>`;
 }
 
+export function renderRobotsTxt(options?: { baseUrl?: string }): string {
+  const siteBase = resolveSiteBaseUrl(options?.baseUrl);
+  const sitemapUrl = `${siteBase}/sitemap.xml`;
+  return `User-agent: *\nAllow: /\n\nSitemap: ${sitemapUrl}\n`;
+}
+
+export function renderSitemapXml(
+  manifests: ProductManifest[],
+  options?: { baseUrl?: string },
+): string {
+  const siteBase = resolveSiteBaseUrl(options?.baseUrl);
+  const urls: string[] = [`${siteBase}/`];
+
+  for (const manifest of manifests) {
+    const encodedSlug = encodeURIComponent(manifest.slug);
+    urls.push(`${siteBase}/${encodedSlug}/`);
+    urls.push(`${siteBase}/${encodedSlug}/privacy.html`);
+    urls.push(`${siteBase}/${encodedSlug}/terms.html`);
+    urls.push(`${siteBase}/${encodedSlug}/refund.html`);
+  }
+
+  const urlEntries = urls
+    .map((loc) => `  <url>\n    <loc>${escapeXml(loc)}</loc>\n  </url>`)
+    .join("\n");
+
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urlEntries}\n</urlset>\n`;
+}
+
 export function buildStaticSite(options: StaticSiteBuildOptions): StaticSiteBuildResult {
   const outDir = resolve(options.outDir);
   const manifests = options.manifests ?? loadProductManifests();
@@ -982,6 +1076,7 @@ export function buildStaticSite(options: StaticSiteBuildOptions): StaticSiteBuil
     const landingHtml = renderProductLandingPage(manifest, {
       checkoutBaseUrl: options.checkoutBaseUrl,
       apiBaseUrl: options.apiBaseUrl,
+      baseUrl: options.baseUrl,
       brandName,
       contactEmail,
       linkMode: "static",
@@ -1038,6 +1133,20 @@ export function buildStaticSite(options: StaticSiteBuildOptions): StaticSiteBuil
       writtenFiles.push(`banners/${lm.slug}.js`);
     }
   }
+
+  writeFileSync(
+    join(outDir, "robots.txt"),
+    renderRobotsTxt({ baseUrl: options.baseUrl }),
+    "utf8",
+  );
+  writtenFiles.push("robots.txt");
+
+  writeFileSync(
+    join(outDir, "sitemap.xml"),
+    renderSitemapXml(manifests, { baseUrl: options.baseUrl }),
+    "utf8",
+  );
+  writtenFiles.push("sitemap.xml");
 
   return {
     outDir,

@@ -25,6 +25,8 @@ import {
   renderLeadMagnetBannerJs,
   renderPortfolioHub,
   renderProductLandingPage,
+  renderRobotsTxt,
+  renderSitemapXml,
   repurposeContent,
   TRACE_COLUMNS,
   validateManifest,
@@ -93,8 +95,10 @@ describe("opc-gtm-kit — Storefront Generator, XSS Safety & Lead Magnet Banner"
       displayName: `PageLens </script><script>alert("xss")</script>`,
       tagline: `Tagline <img src=x onerror="alert(1)">`,
       painPoint: `Pain "quoted" & <injected>`,
+      outcome: `Outcome "breakout" & '</head><script>evil()</script>'`,
       links: {
         ...base.links,
+        homeUrl: "javascript:alert(document.cookie)",
         githubUrl: "javascript:alert(document.cookie)",
       },
     });
@@ -106,11 +110,25 @@ describe("opc-gtm-kit — Storefront Generator, XSS Safety & Lead Magnet Banner"
     });
 
     assert.ok(html.startsWith("<!DOCTYPE html>"));
-    // XSS payloads must be escaped/neutralized
+    // XSS payloads must be escaped/neutralized across body and social meta tags
     assert.ok(!html.includes(`<script>alert("xss")</script>`));
     assert.ok(!html.includes(`<img src=x onerror="alert(1)">`));
+    assert.ok(!html.includes(`<script>evil()</script>`));
     assert.ok(!html.includes(`href="javascript:`));
+    assert.ok(!html.includes(`content="javascript:`));
     assert.ok(html.includes("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"));
+
+    // OpenGraph & Twitter Card meta tags with strict HTML escaping
+    const expectedEscapedTitle =
+      "PageLens &lt;/script&gt;&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; — Tagline &lt;img src=x onerror=&quot;alert(1)&quot;&gt;";
+    const expectedEscapedOutcome =
+      "Outcome &quot;breakout&quot; &amp; &#39;&lt;/head&gt;&lt;script&gt;evil()&lt;/script&gt;&#39;";
+    assert.ok(html.includes(`<meta property="og:title" content="${expectedEscapedTitle}" />`));
+    assert.ok(html.includes(`<meta property="og:description" content="${expectedEscapedOutcome}" />`));
+    assert.ok(html.includes(`<meta property="og:type" content="website" />`));
+    assert.ok(html.includes(`<meta name="twitter:card" content="summary_large_image" />`));
+    assert.ok(html.includes(`<meta name="twitter:title" content="${expectedEscapedTitle}" />`));
+    assert.ok(html.includes(`<meta name="twitter:description" content="${expectedEscapedOutcome}" />`));
 
     // Conversion & trust elements present
     assert.ok(html.includes("Ed25519 Offline Key"));
@@ -133,6 +151,38 @@ describe("opc-gtm-kit — Storefront Generator, XSS Safety & Lead Magnet Banner"
     for (const lm of leadMagnets) {
       assert.ok(hubHtml.includes(lm.slug));
     }
+    assert.ok(
+      hubHtml.includes(
+        `<meta property="og:title" content="OPC Studio — Local-First &amp; Open-Core Product Matrix" />`,
+      ),
+    );
+    assert.ok(hubHtml.includes(`<meta property="og:description" content="Every tool in the OPC Studio portfolio`));
+    assert.ok(hubHtml.includes(`<meta property="og:type" content="website" />`));
+    assert.ok(hubHtml.includes(`<meta name="twitter:card" content="summary_large_image" />`));
+    assert.ok(
+      hubHtml.includes(
+        `<meta name="twitter:title" content="OPC Studio — Local-First &amp; Open-Core Product Matrix" />`,
+      ),
+    );
+    assert.ok(hubHtml.includes(`<meta name="twitter:description" content="Every tool in the OPC Studio portfolio`));
+
+    // Verify Portfolio Hub XSS escaping in OpenGraph & Twitter Card tags
+    const hostileHubHtml = renderPortfolioHub(manifests, leadMagnets, {
+      brandName: `OPC "><script>alert('hub_xss')</script>`,
+      baseUrl: "javascript:alert(1)",
+    });
+    assert.ok(!hostileHubHtml.includes(`<script>alert('hub_xss')</script>`));
+    assert.ok(!hostileHubHtml.includes(`content="javascript:`));
+    assert.ok(
+      hostileHubHtml.includes(
+        `<meta property="og:title" content="OPC &quot;&gt;&lt;script&gt;alert(&#39;hub_xss&#39;)&lt;/script&gt; — Local-First &amp; Open-Core Product Matrix" />`,
+      ),
+    );
+    assert.ok(
+      hostileHubHtml.includes(
+        `<meta name="twitter:description" content="Every tool in the OPC &quot;&gt;&lt;script&gt;alert(&#39;hub_xss&#39;)&lt;/script&gt; portfolio`,
+      ),
+    );
 
     const bannerJs = renderLeadMagnetBannerJs(manifests[0], "lm_rubiks_cube_learn", {
       sourceSlug: "rubiks-cube-learn",
@@ -146,15 +196,91 @@ describe("opc-gtm-kit — Storefront Generator, XSS Safety & Lead Magnet Banner"
 
     const tempOut = mkdtempSync(join(tmpdir(), "opc-gtm-site-"));
     try {
-      const built = buildStaticSite({ outDir: tempOut, manifests, leadMagnets });
-      assert.equal(built.totalFiles, 1 + manifests.length * 4 + leadMagnets.length);
+      const built = buildStaticSite({
+        outDir: tempOut,
+        manifests,
+        leadMagnets,
+        baseUrl: "https://launch.opc.example.com///",
+      });
+      assert.equal(built.totalFiles, 3 + manifests.length * 4 + leadMagnets.length);
+      assert.ok(built.files.includes("robots.txt"));
+      assert.ok(built.files.includes("sitemap.xml"));
       assert.ok(existsSync(join(tempOut, "index.html")));
       assert.ok(existsSync(join(tempOut, "pagelens-interpret/index.html")));
       assert.ok(existsSync(join(tempOut, "pagelens-interpret/privacy.html")));
       assert.ok(existsSync(join(tempOut, "banners/rubiks-cube-learn.js")));
+      assert.ok(existsSync(join(tempOut, "robots.txt")));
+      assert.ok(existsSync(join(tempOut, "sitemap.xml")));
+
+      const robotsTxt = readFileSync(join(tempOut, "robots.txt"), "utf8");
+      assert.ok(robotsTxt.includes("User-agent: *"));
+      assert.ok(robotsTxt.includes("Allow: /"));
+      assert.ok(robotsTxt.includes("Sitemap: https://launch.opc.example.com/sitemap.xml"));
+      assert.ok(!robotsTxt.includes("example.com//"));
+
+      const sitemapXml = readFileSync(join(tempOut, "sitemap.xml"), "utf8");
+      assert.ok(sitemapXml.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n'));
+      assert.ok(sitemapXml.includes('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'));
+      assert.ok(sitemapXml.trimEnd().endsWith("</urlset>"));
+      // No trailing double slashes after origin
+      const locMatches = [...sitemapXml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+      assert.equal(locMatches.length, 1 + manifests.length * 4);
+      assert.ok(locMatches.includes("https://launch.opc.example.com/"));
+      for (const m of manifests) {
+        assert.ok(locMatches.includes(`https://launch.opc.example.com/${m.slug}/`));
+        assert.ok(locMatches.includes(`https://launch.opc.example.com/${m.slug}/privacy.html`));
+        assert.ok(locMatches.includes(`https://launch.opc.example.com/${m.slug}/terms.html`));
+        assert.ok(locMatches.includes(`https://launch.opc.example.com/${m.slug}/refund.html`));
+      }
+      for (const loc of locMatches) {
+        const withoutProtocol = loc.replace(/^https?:\/\//, "");
+        assert.ok(!withoutProtocol.includes("//"), `Unexpected double slash in sitemap URL: ${loc}`);
+      }
     } finally {
       rmSync(tempOut, { recursive: true, force: true });
     }
+  });
+
+  it("produces well-formed sitemap.xml & clean robots.txt with default origin and XML/URL-escaped slugs", () => {
+    const defaultRobots = renderRobotsTxt();
+    assert.equal(
+      defaultRobots,
+      "User-agent: *\nAllow: /\n\nSitemap: https://opc.example.com/sitemap.xml\n",
+    );
+
+    const baseManifest = getProductManifest("pagelens-interpret")!;
+    const specialSlugManifest = validateManifest({
+      ...baseManifest,
+      slug: `maker's tool & <beta> "v2"`,
+    });
+
+    const xml = renderSitemapXml([specialSlugManifest], {
+      baseUrl: "https://opc.example.com/",
+    });
+    assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
+    assert.ok(xml.includes('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'));
+    // Unescaped characters must never leak into <loc>
+    assert.ok(!xml.includes("<beta>"));
+    assert.ok(!xml.includes(" & "));
+    assert.ok(!xml.includes("'s"));
+    // Single quote in percent-encoded slug must be XML-escaped as &apos;
+    assert.ok(
+      xml.includes(
+        "<loc>https://opc.example.com/maker&apos;s%20tool%20%26%20%3Cbeta%3E%20%22v2%22/</loc>",
+      ),
+    );
+    assert.ok(
+      xml.includes(
+        "<loc>https://opc.example.com/maker&apos;s%20tool%20%26%20%3Cbeta%3E%20%22v2%22/privacy.html</loc>",
+      ),
+    );
+    // Validate balanced tags and zero bare ampersands
+    const openUrls = (xml.match(/<url>/g) || []).length;
+    const closeUrls = (xml.match(/<\/url>/g) || []).length;
+    assert.equal(openUrls, 5);
+    assert.equal(closeUrls, 5);
+    const bareAmpersands = xml.replace(/&(amp|lt|gt|quot|apos);/g, "").includes("&");
+    assert.equal(bareAmpersands, false);
   });
 });
 
@@ -475,7 +601,7 @@ describe("opc-gtm-kit — HTTP Server, Mock opc-os & data_analysis Sync, and CLI
         body: JSON.stringify({ dryRun: true }),
       });
       assert.equal(dryBuildRes.status, 200);
-      assert.equal(((await dryBuildRes.json()) as { totalFiles: number }).totalFiles, 19);
+      assert.equal(((await dryBuildRes.json()) as { totalFiles: number }).totalFiles, 21);
 
       const blockedBuildRes = await fetch(`${baseUrl}/api/v1/storefront/build`, {
         method: "POST",
@@ -711,11 +837,13 @@ describe("opc-gtm-kit — HTTP Server, Mock opc-os & data_analysis Sync, and CLI
       assert.ok(existsSync(join(tmpDir, "legal-out/MACOS_NOTARIZATION_CHECKLIST.md")));
 
       const codeBuild = await runCli(
-        ["build-site", "--out", join(tmpDir, "site-out")],
+        ["build-site", "--out", join(tmpDir, "site-out"), "--base-url", "https://opc.studio/"],
         io,
       );
       assert.equal(codeBuild, 0);
       assert.ok(existsSync(join(tmpDir, "site-out/index.html")));
+      assert.ok(existsSync(join(tmpDir, "site-out/robots.txt")));
+      assert.ok(existsSync(join(tmpDir, "site-out/sitemap.xml")));
 
       const codeSync = await runCli(["sync", "--target", "all", "--db", dbFile], io);
       assert.equal(codeSync, 0);

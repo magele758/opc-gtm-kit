@@ -392,6 +392,8 @@ export function createGtmServer(options?: GtmServerOptions): GtmServerHandle {
               `${m.slug}/refund.html`,
             ]),
             ...leadMagnets.map((lm) => `banners/${lm.slug}.js`),
+            "robots.txt",
+            "sitemap.xml",
           ];
           sendJson(res, 200, {
             ok: true,
@@ -416,6 +418,7 @@ export function createGtmServer(options?: GtmServerOptions): GtmServerHandle {
               ? body.checkoutBaseUrl
               : options?.checkoutBaseUrl,
           apiBaseUrl: typeof body.apiBaseUrl === "string" ? body.apiBaseUrl : undefined,
+          baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : undefined,
           entityName:
             typeof body.entityName === "string" ? body.entityName : options?.brandName,
           contactEmail:
