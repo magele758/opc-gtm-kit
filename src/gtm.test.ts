@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { runCli } from "./cli.ts";
+import {
+  inspectLandingPageHtmlSafety,
+  runCli,
+  type DoctorReport,
+} from "./cli.ts";
 import {
   auditLicenseMatrix,
   buildStaticSite,
@@ -867,6 +871,268 @@ describe("opc-gtm-kit — HTTP Server, Mock opc-os & data_analysis Sync, and CLI
         readFileSync(new URL("../package.json", import.meta.url), "utf8"),
       ) as { dependencies?: Record<string, string> };
       assert.equal(pkg.dependencies, undefined);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs CLI doctor diagnostics cleanly against temporary SQLite database and lists doctor in help", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "opc-gtm-doctor-"));
+    const tempDb = join(tmpDir, "doctor.db");
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const io = {
+      stdout: (m: string) => logs.push(m),
+      stderr: (m: string) => errors.push(m),
+    };
+
+    try {
+      const helpCode = await runCli(["--help"], io);
+      assert.equal(helpCode, 0);
+      assert.ok(logs.at(-1)!.includes("doctor"));
+
+      const doctorCode = await runCli(["doctor", "--db", tempDb], io);
+      assert.equal(doctorCode, 0);
+      assert.equal(errors.length, 0);
+      assert.ok(existsSync(tempDb));
+
+      const report = JSON.parse(logs.at(-1)!) as DoctorReport;
+      assert.equal(report.ok, true);
+      assert.equal(report.command, "doctor");
+      assert.equal(report.nodeVersion, process.version);
+      assert.equal(report.manifestsCount, 4);
+      assert.equal(report.leadMagnetsCount, 2);
+      assert.equal(report.licenseAuditOk, true);
+      assert.equal(report.licenseCleanCount, 7);
+      assert.equal(report.licenseFlaggedCount, 0);
+      assert.equal(report.sqliteOk, true);
+      assert.equal(report.htmlSafetyOk, true);
+      assert.deepEqual(report.warnings, []);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("opc-gtm-kit — CLI Doctor, Manifest, License, UTM & SEO HTML Sanity Edge Cases", () => {
+  it("flags contaminated vs weak-copyleft licenses and reports accurate clean/flagged counts in doctor", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "opc-gtm-doctor-lic-"));
+    const tempDb = join(tmpDir, "lic-doctor.db");
+    const criticalLicenseFile = join(tmpDir, "critical-licenses.json");
+    const warningLicenseFile = join(tmpDir, "warning-licenses.json");
+
+    writeFileSync(
+      criticalLicenseFile,
+      JSON.stringify([
+        {
+          repo: "pagelens-interpret",
+          role: "flagship_paid",
+          spdx: "LicenseRef-Proprietary",
+          dependencyLicenses: ["MIT", "AGPL-3.0-only"],
+        },
+        {
+          repo: "opc-gtm-kit",
+          role: "internal_infra",
+          spdx: "MIT",
+          dependencyLicenses: [],
+        },
+      ]),
+      "utf8",
+    );
+
+    writeFileSync(
+      warningLicenseFile,
+      JSON.stringify([
+        {
+          repo: "hyper-vibekanban",
+          role: "open_core",
+          spdx: "Apache-2.0",
+          dependencyLicenses: ["MIT", "LGPL-2.1-only"],
+        },
+        {
+          repo: "opc-gtm-kit",
+          role: "internal_infra",
+          spdx: "MIT",
+          dependencyLicenses: [],
+        },
+      ]),
+      "utf8",
+    );
+
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const io = {
+      stdout: (m: string) => logs.push(m),
+      stderr: (m: string) => errors.push(m),
+    };
+
+    try {
+      const criticalCode = await runCli(
+        ["doctor", "--db", tempDb, "--license-file", criticalLicenseFile],
+        io,
+      );
+      assert.equal(criticalCode, 1);
+      const criticalReport = JSON.parse(logs.at(-1)!) as DoctorReport;
+      assert.equal(criticalReport.ok, false);
+      assert.equal(criticalReport.command, "doctor");
+      assert.equal(criticalReport.licenseAuditOk, false);
+      assert.equal(criticalReport.licenseCleanCount, 1);
+      assert.equal(criticalReport.licenseFlaggedCount, 1);
+      assert.ok(
+        criticalReport.warnings.some((w) => w.includes("AGPL-3.0-only")),
+      );
+
+      const warningCode = await runCli(
+        ["doctor", "--db", tempDb, "--license-file", warningLicenseFile],
+        io,
+      );
+      assert.equal(warningCode, 0);
+      const warningReport = JSON.parse(logs.at(-1)!) as DoctorReport;
+      assert.equal(warningReport.ok, true);
+      assert.equal(warningReport.licenseAuditOk, true);
+      assert.equal(warningReport.licenseCleanCount, 1);
+      assert.equal(warningReport.licenseFlaggedCount, 1);
+      assert.ok(
+        warningReport.warnings.some((w) => w.includes("LGPL-2.1-only")),
+      );
+      assert.equal(errors.length, 0);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("detects broken manifest links, orphan lead-magnet targets, UTM edge cases, and SEO/HTML safety violations", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "opc-gtm-doctor-edge-"));
+    const tempDb = join(tmpDir, "edge-doctor.db");
+    const badManifestsDir = join(tmpDir, "manifests");
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const io = {
+      stdout: (m: string) => logs.push(m),
+      stderr: (m: string) => errors.push(m),
+    };
+
+    try {
+      const baseManifest = getProductManifest("pagelens-interpret")!;
+      rmSync(badManifestsDir, { recursive: true, force: true });
+      const { mkdirSync } = await import("node:fs");
+      mkdirSync(badManifestsDir, { recursive: true });
+
+      writeFileSync(
+        join(badManifestsDir, "unsafe-product.json"),
+        JSON.stringify({
+          ...baseManifest,
+          slug: "unsafe-product",
+          links: {
+            ...baseManifest.links,
+            githubUrl: "javascript:alert(1)",
+          },
+        }),
+        "utf8",
+      );
+
+      writeFileSync(
+        join(badManifestsDir, "lead-magnets.json"),
+        JSON.stringify([
+          {
+            slug: "broken-magnet",
+            name: "Broken Magnet",
+            tagline: "Broken target slug test",
+            repoRole: "lead_magnet",
+            spdx: "MIT",
+            siteUrl: "https://opc.example.com/tools/broken-magnet",
+            repoUrl: "https://github.com/opc-example/broken-magnet",
+            targetProductSlug: "non-existent-slug",
+            utmCampaign: "lm_broken",
+            hookText: "Try our flagship product",
+          },
+        ]),
+        "utf8",
+      );
+
+      const badCode = await runCli(
+        ["doctor", "--db", tempDb, "--manifests-dir", badManifestsDir],
+        io,
+      );
+      assert.equal(badCode, 1);
+      assert.equal(errors.length, 0);
+
+      const badReport = JSON.parse(logs.at(-1)!) as DoctorReport;
+      assert.equal(badReport.ok, false);
+      assert.equal(badReport.manifestsCount, 1);
+      assert.equal(badReport.leadMagnetsCount, 1);
+      // Storefront sanitizer neutralizes javascript: links to "#" in rendered HTML
+      assert.equal(badReport.htmlSafetyOk, true);
+      assert.ok(
+        badReport.warnings.some((w) => w.includes("githubUrl")),
+      );
+      assert.ok(
+        badReport.warnings.some((w) => w.includes("non-existent-slug")),
+      );
+
+      // Direct HTML/SEO safety checks for unescaped javascript:, <title>, and <meta name="description">
+      const cleanHtml = renderProductLandingPage(baseManifest);
+      assert.deepEqual(inspectLandingPageHtmlSafety(cleanHtml, baseManifest.slug), {
+        ok: true,
+        issues: [],
+      });
+
+      const jsLinkCheck = inspectLandingPageHtmlSafety(
+        `<!DOCTYPE html><html><head><title>Test</title><meta name="description" content="Desc" /></head><body><a href="javascript:alert(1)">Bad</a></body></html>`,
+        "bad-js",
+      );
+      assert.equal(jsLinkCheck.ok, false);
+      assert.ok(jsLinkCheck.issues.some((i) => i.includes("javascript:")));
+
+      const missingSeoCheck = inspectLandingPageHtmlSafety(
+        `<!DOCTYPE html><html><head><title>   </title></head><body><a href="https://opc.example.com">OK</a></body></html>`,
+        "missing-seo",
+      );
+      assert.equal(missingSeoCheck.ok, false);
+      assert.equal(missingSeoCheck.issues.length, 2);
+
+      // Manifest & UTM sanity edge cases
+      assert.throws(
+        () => buildUtmUrl("https://opc.example.com/app", { source: "   " }),
+        /non-empty source/,
+      );
+      assert.throws(() =>
+        buildUtmUrl("not-a-valid-absolute-url", { source: "x" }),
+      );
+      const preservedUtm = buildUtmUrl(
+        "https://opc.example.com/pagelens-interpret?tier=pro_buyout",
+        {
+          source: "  HackerNews ",
+          medium: " Community ",
+          campaign: "launch_q4",
+          term: "ai_dubbing",
+        },
+      );
+      assert.equal(
+        preservedUtm,
+        "https://opc.example.com/pagelens-interpret?tier=pro_buyout&utm_source=hackernews&utm_medium=community&utm_campaign=launch_q4&utm_term=ai_dubbing",
+      );
+
+      assert.throws(
+        () => validateManifest(null),
+        /expected JSON object/,
+      );
+      assert.throws(
+        () =>
+          validateManifest({
+            ...baseManifest,
+            distribution: "invalid_dist",
+          }),
+        /Unsupported distribution/,
+      );
+      assert.throws(
+        () =>
+          validateManifest({
+            ...baseManifest,
+            pricing: { currency: "USD", tiers: [] },
+          }),
+        /pricing\.tiers/,
+      );
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
