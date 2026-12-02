@@ -1,7 +1,46 @@
-# opc-gtm-kit
+# OPC-GTM-Kit — 30 秒内从一份清单生成落地页和商店过审说明
 
-**Zero-Dependency Go-To-Market (GTM) Toolkit for One-Person Companies (OPC)**  
-**一人公司（OPC）零外部依赖全链路商业化与增长工具箱**
+30 秒内把一份 JSON 产品清单变成可打开的静态落地页、隐私条款、退款说明和商店权限说明，并写出五个平台能直接粘贴的追踪短链文案。
+
+## 90 秒快速体验
+
+需要 Node.js 22.6 或更高（本机用 v26.7.0 跑通）。不用 `npm install`。下面的命令会克隆仓库、跑完测试，并写出静态站和过审说明。
+
+```bash
+git clone --depth 1 https://github.com/magele758/opc-gtm-kit.git
+cd opc-gtm-kit
+node --test src/*.test.ts
+node src/cli.ts build-site --out ./dist-site
+node src/cli.ts legal --slug pagelens-interpret --out ./dist-site/legal
+node src/cli.ts audit-licenses
+```
+
+## 诚实对比（/vs）
+
+| 维度 | 本项目 | 常见替代方案 / 旧工作流 |
+| --- | --- | --- |
+| 上架材料速度 | 一份 JSON 清单生成静态页、隐私条款和权限说明 | 每次套 Next.js 模板改三天，还容易抄到不合规的隐私模板 |
+| 版式自由度 | 生成单页静态站，版式固定 | 自己改模板或请设计师，能做出完全不同的多页营销站 |
+| 复杂法务主体 | 按清单填出隐私、条款和退款说明 | 多地区主体、已有律师定稿时，律师文本仍然更合适 |
+| 五平台文案 | 一次写出五条带来源标记的短链草稿 | 各平台语气仍要人改；本工具不登录、不代发 |
+
+## 不适用边界（When Not to Use）
+
+- 不适合要登录、会员、购物车或收银台的完整网站。这里只生成静态页和说明文稿。
+- 不适合已经请律师按公司主体定稿、不能改用模板条款的团队。
+- 不适合要多语言内容后台、服务端渲染或自由排版设计系统的营销站。
+- Limitations: 不替你提交商店审核，也不登录社交平台发帖。生成稿不能代替律师意见。
+- When not to use: 如果只是改已有网站上一句文案，直接改原站更快，不必跑这套生成器。
+
+## 实机演示与验证
+
+仓库里没有截图或 GIF。30 秒体验就是上一节的命令。本机 `node --test src/*.test.ts` 通过 13 项测试；`build-site` 写出 21 个文件，包含落地页、隐私页、条款页、退款页和两条引流挂件脚本；`legal --slug pagelens-interpret` 写出隐私政策、服务条款、退款政策和商店权限说明。这是同一仓库可以复现的 benchmark。
+
+## 唯一出口
+
+桥接尖刀：`opc-gtm-kit`
+
+---
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-indigo.svg)](./LICENSE)
 [![Runtime: Node.js Native TS](https://img.shields.io/badge/Node.js-%3E%3D22.6%20Native%20TS-10b981.svg)](https://nodejs.org)
