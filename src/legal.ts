@@ -362,6 +362,20 @@ export function auditLicenseMatrix(repos: RepoLicenseInput[]): LicenseAuditRepor
           `Maintain strict one-way isolation: integrate only via external UTM banner links, never shared internal packages.`,
         );
       }
+    } else if (entry.role === "internal_infra" && rootClass === "strong_copyleft") {
+      issues.push(
+        `internal_infra repository "${entry.repo}" root SPDX "${entry.spdx}" is strong copyleft and must not pass silently.`,
+      );
+      remediation.push(
+        `Relicense "${entry.repo}" off ${entry.spdx}, or isolate that strong-copyleft tree from infrastructure that ships beside commercial products.`,
+      );
+    }
+
+    if (entry.licenseFileMissing) {
+      issues.push("license_file_missing");
+      remediation.push(
+        `Add a readable license declaration for "${entry.repo}" (package.json "license", a LICENSE SPDX header, or manifest licenseFiles) under the repository root.`,
+      );
     }
 
     const contaminated = contaminatingLicenses.length > 0;
@@ -387,7 +401,10 @@ export function auditLicenseMatrix(repos: RepoLicenseInput[]): LicenseAuditRepor
 
   const criticalCount = findings.filter((f) => f.status === "critical").length;
   const warningCount = findings.filter((f) => f.status === "warning").length;
-  const ok = criticalCount === 0;
+  const missingDeclaration = findings.some((f) =>
+    f.issues.includes("license_file_missing"),
+  );
+  const ok = criticalCount === 0 && !missingDeclaration;
 
   const tableRows = findings
     .map(

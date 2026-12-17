@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const DISTRIBUTIONS = [
@@ -97,6 +97,8 @@ export interface ProductManifest {
   pricing: ProductPricing;
   privacyPledge: PrivacyPledge;
   links: ProductLinks;
+  /** Relative declaration paths. `..` segments are rejected. */
+  licenseFiles?: string[];
 }
 
 export interface LeadMagnetConfig {
@@ -117,6 +119,20 @@ export interface RepoLicenseInput {
   role: RepoRole;
   spdx: string;
   dependencyLicenses?: string[];
+  licenseFiles?: string[];
+  /** Set when package.json / LICENSE / licenseFiles could not be read. */
+  licenseFileMissing?: boolean;
+}
+
+export interface LicenseMatrixOptions {
+  repoRoot?: string;
+  baseDir?: string;
+}
+
+export interface ResolvedLicenseDeclaration {
+  spdx: string | null;
+  dependencyLicenses: string[];
+  missing: boolean;
 }
 
 const DEFAULT_MANIFESTS_DIR = resolve(
@@ -268,6 +284,8 @@ export function validateManifest(raw: unknown): ProductManifest {
         : `${baseSite}/${slug}/changelog`,
   };
 
+  const licenseFiles = parseLicenseFiles(raw.licenseFiles, slug);
+
   return {
     product,
     slug,
@@ -289,6 +307,7 @@ export function validateManifest(raw: unknown): ProductManifest {
     pricing,
     privacyPledge,
     links,
+    ...(licenseFiles ? { licenseFiles } : {}),
   };
 }
 
@@ -363,29 +382,184 @@ export function getLeadMagnet(
   return loadLeadMagnets(manifestsDir).find((lm) => lm.slug === slug);
 }
 
+const KIT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+export function isSafeRelativeLicensePath(rel: string): boolean {
+  if (typeof rel !== "string") return false;
+  const trimmed = rel.trim();
+  if (!trimmed || trimmed.includes("\0")) return false;
+  let decoded = trimmed;
+  try {
+    decoded = decodeURIComponent(trimmed);
+  } catch {
+    return false;
+  }
+  const norm = decoded.replace(/\\/g, "/");
+  if (norm.split("/").some((part) => part === "..")) return false;
+  if (norm.startsWith("/") || norm.startsWith("~")) return false;
+  if (/^[A-Za-z]:/.test(norm)) return false;
+  return true;
+}
+
+function parseLicenseFiles(raw: unknown, slug: string): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error(
+      `Manifest "${slug}" licenseFiles must be an array of relative paths`,
+    );
+  }
+  if (raw.length === 0) return undefined;
+  return raw.map((item, idx) => {
+    if (typeof item !== "string" || !isSafeRelativeLicensePath(item)) {
+      throw new Error(
+        `Manifest "${slug}" licenseFiles[${idx}] must be a relative path without ".."`,
+      );
+    }
+    return item.trim();
+  });
+}
+
+function tryReadText(absPath: string): string | null {
+  try {
+    return readFileSync(absPath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+export function extractSpdxFromDeclaration(filename: string, text: string): string | null {
+  const base = filename.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
+  if (base === "package.json") {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (!isRecord(parsed)) return null;
+      const license = parsed.license;
+      if (typeof license === "string" && license.trim().length > 0) {
+        return license.trim();
+      }
+      if (isRecord(license) && typeof license.type === "string" && license.type.trim()) {
+        return license.type.trim();
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  const spdxLine = text.match(/SPDX-License-Identifier:\s*([A-Za-z0-9][A-Za-z0-9.+-]*)/);
+  if (spdxLine?.[1]) return spdxLine[1];
+
+  const first =
+    text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? "";
+  if (/^[A-Za-z0-9][A-Za-z0-9.+-]*$/.test(first)) return first;
+  if (/^MIT\b/i.test(first)) return "MIT";
+  if (/Apache License/i.test(first)) return "Apache-2.0";
+  if (/GNU AFFERO/i.test(first)) return "AGPL-3.0-only";
+  if (/GNU GENERAL PUBLIC LICENSE/i.test(first)) return "GPL-3.0-only";
+  if (/CC-BY-NC/i.test(first) || /Attribution-NonCommercial/i.test(first)) {
+    return "CC-BY-NC-4.0";
+  }
+  return null;
+}
+
+function resolveInside(baseDir: string, rel: string): string | null {
+  if (!isSafeRelativeLicensePath(rel)) return null;
+  const base = resolve(baseDir);
+  const abs = resolve(base, rel.trim());
+  const prefix = base.endsWith(sep) ? base : `${base}${sep}`;
+  if (abs !== base && !abs.startsWith(prefix)) return null;
+  return abs;
+}
+
+export function resolveLicenseBase(options?: LicenseMatrixOptions): string {
+  const raw = options?.repoRoot?.trim() || options?.baseDir?.trim();
+  if (raw) return resolve(raw);
+  return KIT_ROOT;
+}
+
+export function readLicenseDeclaration(
+  baseDir: string,
+  licenseFiles?: string[],
+): ResolvedLicenseDeclaration {
+  if (licenseFiles && licenseFiles.length > 0) {
+    const found: string[] = [];
+    let missing = false;
+    for (const rel of licenseFiles) {
+      const abs = resolveInside(baseDir, rel);
+      if (!abs) {
+        missing = true;
+        continue;
+      }
+      const text = tryReadText(abs);
+      if (text == null) {
+        missing = true;
+        continue;
+      }
+      const id = extractSpdxFromDeclaration(rel, text);
+      if (!id) missing = true;
+      else found.push(id);
+    }
+    return {
+      spdx: found[0] ?? null,
+      dependencyLicenses: found.slice(1),
+      missing: missing || found.length === 0,
+    };
+  }
+
+  const pkgText = tryReadText(resolve(baseDir, "package.json"));
+  if (pkgText != null) {
+    const id = extractSpdxFromDeclaration("package.json", pkgText);
+    if (id) return { spdx: id, dependencyLicenses: [], missing: false };
+  }
+  for (const name of ["LICENSE", "LICENSE.md", "LICENSE.txt"]) {
+    const text = tryReadText(resolve(baseDir, name));
+    if (text == null) continue;
+    const id = extractSpdxFromDeclaration(name, text);
+    if (id) return { spdx: id, dependencyLicenses: [], missing: false };
+  }
+  return { spdx: null, dependencyLicenses: [], missing: true };
+}
+
+function toLicenseRow(
+  repo: string,
+  role: RepoRole,
+  fallbackSpdx: string,
+  declaration: ResolvedLicenseDeclaration,
+): RepoLicenseInput {
+  return {
+    repo,
+    role,
+    spdx: declaration.spdx ?? fallbackSpdx,
+    dependencyLicenses: [...declaration.dependencyLicenses],
+    ...(declaration.missing ? { licenseFileMissing: true as const } : {}),
+  };
+}
+
 export function getDefaultRepoLicenseMatrix(
   manifestsDir: string = DEFAULT_MANIFESTS_DIR,
+  options?: LicenseMatrixOptions,
 ): RepoLicenseInput[] {
-  const products = loadProductManifests(manifestsDir).map((m) => ({
-    repo: m.slug,
-    role: m.repoRole,
-    spdx: m.spdx,
-    dependencyLicenses: ["MIT", "Apache-2.0", "ISC"],
-  }));
-  const leadMagnets = loadLeadMagnets(manifestsDir).map((lm) => ({
-    repo: lm.slug,
-    role: lm.repoRole,
-    spdx: lm.spdx,
-    dependencyLicenses: ["MIT"],
-  }));
+  const baseDir = resolveLicenseBase(options);
+  const shared = readLicenseDeclaration(baseDir);
+  const products = loadProductManifests(manifestsDir).map((m) =>
+    toLicenseRow(
+      m.slug,
+      m.repoRole,
+      m.spdx,
+      m.licenseFiles && m.licenseFiles.length > 0
+        ? readLicenseDeclaration(baseDir, m.licenseFiles)
+        : shared,
+    ),
+  );
+  const leadMagnets = loadLeadMagnets(manifestsDir).map((lm) =>
+    toLicenseRow(lm.slug, lm.repoRole, lm.spdx, shared),
+  );
   return [
     ...products,
     ...leadMagnets,
-    {
-      repo: "opc-gtm-kit",
-      role: "internal_infra",
-      spdx: "MIT",
-      dependencyLicenses: [],
-    },
+    toLicenseRow("opc-gtm-kit", "internal_infra", shared.spdx ?? "UNKNOWN", shared),
   ];
 }

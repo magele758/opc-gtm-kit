@@ -477,7 +477,10 @@ export function createGtmServer(options?: GtmServerOptions): GtmServerHandle {
         const body = await readRequestBody(req);
         const repos = Array.isArray(body.repos)
           ? (body.repos as RepoLicenseInput[])
-          : getDefaultRepoLicenseMatrix(manifestsDir);
+          : getDefaultRepoLicenseMatrix(manifestsDir, {
+              repoRoot: typeof body.repoRoot === "string" ? body.repoRoot : undefined,
+              baseDir: typeof body.baseDir === "string" ? body.baseDir : undefined,
+            });
         const report = auditLicenseMatrix(repos);
         sendJson(res, 200, {
           ok: true,
@@ -615,6 +618,56 @@ export function createGtmServer(options?: GtmServerOptions): GtmServerHandle {
         sendJson(res, 200, {
           ok: true,
           ...result,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/utm/convert") {
+        const body = await readRequestBody(req);
+        const product = typeof body.product === "string" ? body.product.trim() : "";
+        const customerId = typeof body.customerId === "string" ? body.customerId.trim() : "";
+        const orderId = typeof body.orderId === "string" ? body.orderId.trim() : "";
+        const currency = typeof body.currency === "string" ? body.currency.trim() : "";
+        const event = body.event;
+        const grossMinor = body.grossMinor;
+
+        if (!product || !customerId || !orderId || !currency) {
+          sendJson(res, 400, {
+            ok: false,
+            error: "`product`, `customerId`, `orderId`, and `currency` are required",
+          });
+          return;
+        }
+        if (event !== "purchased" && event !== "refunded") {
+          sendJson(res, 400, {
+            ok: false,
+            error: '`event` must be "purchased" or "refunded"',
+          });
+          return;
+        }
+        if (typeof grossMinor !== "number" || !Number.isFinite(grossMinor)) {
+          sendJson(res, 400, {
+            ok: false,
+            error: "`grossMinor` must be a finite number",
+          });
+          return;
+        }
+
+        const result = await store.recordConversion({
+          product,
+          customerId,
+          orderId,
+          grossMinor,
+          currency,
+          event,
+          planTier: typeof body.planTier === "string" ? body.planTier : undefined,
+          at: typeof body.at === "string" ? body.at : undefined,
+        });
+
+        sendJson(res, 200, {
+          ok: true,
+          duplicate: result.duplicate,
+          conversion: result.conversion,
         });
         return;
       }

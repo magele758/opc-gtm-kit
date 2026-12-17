@@ -5,46 +5,46 @@ import {
 } from "./growth.ts";
 
 export const TRACE_COLUMNS = [
+  "event_id",
   "trace_id",
-  "event_name",
-  "event_time",
-  "product",
-  "user_id",
+  "span_id",
+  "parent_span_id",
   "session_id",
-  "channel",
-  "campaign",
-  "source",
-  "medium",
-  "landing_path",
-  "referrer",
-  "plan_tier",
-  "revenue_usd",
-  "currency",
-  "status",
-  "metadata_json",
+  "user_id",
+  "event_type",
+  "event_name",
+  "service_name",
+  "page_path",
+  "page_url",
+  "page_title",
+  "status_code",
+  "duration_ms",
+  "created_at",
+  "timestamp_ms",
+  "properties",
 ] as const;
 
 export type TraceColumn = (typeof TRACE_COLUMNS)[number];
-export type TraceEventName = "acquired" | "waitlist_joined";
+export type TraceEventName = "acquired" | "waitlist_joined" | "purchased" | "refunded";
 
 export interface TraceRow {
+  event_id: string;
   trace_id: string;
-  event_name: TraceEventName;
-  event_time: string;
-  product: string;
-  user_id: string;
+  span_id: string;
+  parent_span_id: string | null;
   session_id: string;
-  channel: string;
-  campaign: string;
-  source: string;
-  medium: string;
-  landing_path: string;
-  referrer: string;
-  plan_tier: string;
-  revenue_usd: number;
-  currency: string;
-  status: string;
-  metadata_json: string;
+  user_id: string;
+  event_type: string;
+  event_name: TraceEventName;
+  service_name: string;
+  page_path: string;
+  page_url: string;
+  page_title: string;
+  status_code: number;
+  duration_ms: number;
+  created_at: string;
+  timestamp_ms: number;
+  properties: string;
 }
 
 export interface OpcOsSyncConfig {
@@ -165,6 +165,49 @@ export async function syncPendingAcquisitionsToOpcOs(
   };
 }
 
+function revenueUsdForConversion(
+  event: "purchased" | "refunded",
+  grossMinor: number,
+  currency: string,
+): number | null {
+  if (currency.trim().toUpperCase() !== "USD") return null;
+  const magnitude = grossMinor / 100;
+  return event === "refunded" ? -magnitude : magnitude;
+}
+
+function buildTraceRow(input: {
+  eventId: string;
+  eventName: TraceEventName;
+  createdAt: string;
+  userId: string;
+  serviceName: string;
+  pagePath: string;
+  pageUrl: string;
+  pageTitle: string;
+  properties: Record<string, unknown>;
+}): TraceRow {
+  const ts = Date.parse(input.createdAt);
+  return {
+    event_id: input.eventId,
+    trace_id: input.eventId,
+    span_id: input.eventId.slice(0, 32),
+    parent_span_id: null,
+    session_id: `sess_${input.eventId}`,
+    user_id: input.userId,
+    event_type: "gtm",
+    event_name: input.eventName,
+    service_name: input.serviceName,
+    page_path: input.pagePath,
+    page_url: input.pageUrl,
+    page_title: input.pageTitle,
+    status_code: 200,
+    duration_ms: 0,
+    created_at: input.createdAt,
+    timestamp_ms: Number.isFinite(ts) ? ts : Date.now(),
+    properties: JSON.stringify(input.properties),
+  };
+}
+
 export function exportTraces(
   product?: string,
   options?: { store?: GtmStore },
@@ -172,6 +215,7 @@ export function exportTraces(
   const store = options?.store ?? getDefaultStore();
   const acquisitions = store.listAcquisitions(product);
   const waitlistRows = store.listWaitlist(product);
+  const conversions = store.listConversions(product);
 
   const rows: TraceRow[] = [];
 
@@ -183,58 +227,90 @@ export function exportTraces(
           ? "none"
           : "utm";
 
-    rows.push({
-      trace_id: acq.eventId,
-      event_name: "acquired",
-      event_time: acq.at,
-      product: acq.product,
-      user_id: acq.customerId,
-      session_id: `sess_${acq.eventId}`,
-      channel: acq.channel,
-      campaign: acq.campaign,
-      source: acq.rawSource,
-      medium,
-      landing_path: acq.landingPath,
-      referrer: acq.reference,
-      plan_tier: "free",
-      revenue_usd: 0,
-      currency: "USD",
-      status: "ok",
-      metadata_json: JSON.stringify({
-        service: "opc-gtm-kit",
-        opc_os_synced: Boolean(acq.opcOsSyncedAt),
+    rows.push(
+      buildTraceRow({
+        eventId: acq.eventId,
+        eventName: "acquired",
+        createdAt: acq.at,
+        userId: acq.customerId,
+        serviceName: acq.product,
+        pagePath: acq.landingPath,
+        pageUrl: acq.reference,
+        pageTitle: acq.product,
+        properties: {
+          channel: acq.channel,
+          campaign: acq.campaign,
+          source: acq.rawSource,
+          medium,
+          plan_tier: "free",
+          revenue_usd: 0,
+          currency: "USD",
+          service: "opc-gtm-kit",
+          opc_os_synced: Boolean(acq.opcOsSyncedAt),
+        },
       }),
-    });
+    );
   }
 
   for (const wl of waitlistRows) {
-    rows.push({
-      trace_id: `trace_${wl.waitlistId}`,
-      event_name: "waitlist_joined",
-      event_time: wl.createdAt,
-      product: wl.product,
-      user_id: wl.customerId,
-      session_id: `sess_${wl.waitlistId}`,
-      channel: wl.channel,
-      campaign: wl.campaign,
-      source: wl.channel,
-      medium: "waitlist_form",
-      landing_path: `/waitlist/${wl.product.toLowerCase()}`,
-      referrer: `waitlist:${wl.waitlistId}`,
-      plan_tier: "free",
-      revenue_usd: 0,
-      currency: "USD",
-      status: "ok",
-      metadata_json: JSON.stringify({
-        service: "opc-gtm-kit",
-        email_hash: wl.emailHash,
-        email_masked: wl.emailMasked,
-        has_note: wl.note.length > 0,
+    rows.push(
+      buildTraceRow({
+        eventId: `trace_${wl.waitlistId}`,
+        eventName: "waitlist_joined",
+        createdAt: wl.createdAt,
+        userId: wl.customerId,
+        serviceName: wl.product,
+        pagePath: `/waitlist/${wl.product.toLowerCase()}`,
+        pageUrl: `waitlist:${wl.waitlistId}`,
+        pageTitle: wl.product,
+        properties: {
+          channel: wl.channel,
+          campaign: wl.campaign,
+          source: wl.channel,
+          medium: "waitlist_form",
+          plan_tier: "free",
+          revenue_usd: 0,
+          currency: "USD",
+          service: "opc-gtm-kit",
+          email_hash: wl.emailHash,
+          email_masked: wl.emailMasked,
+          has_note: wl.note.length > 0,
+        },
       }),
-    });
+    );
   }
 
-  rows.sort((a, b) => a.event_time.localeCompare(b.event_time));
+  for (const conv of conversions) {
+    const revenueUsd = revenueUsdForConversion(conv.event, conv.grossMinor, conv.currency);
+    const properties: Record<string, unknown> = {
+      channel: conv.channel,
+      campaign: conv.campaign,
+      plan_tier: conv.planTier || "pro",
+      revenue_usd: revenueUsd,
+      gross_minor: conv.grossMinor,
+      currency: conv.currency,
+      order_id: conv.orderId,
+      product: conv.product,
+      service: "opc-gtm-kit",
+    };
+    if (conv.emailHash) properties.email_hash = conv.emailHash;
+
+    rows.push(
+      buildTraceRow({
+        eventId: conv.conversionId,
+        eventName: conv.event,
+        createdAt: conv.createdAt,
+        userId: conv.customerId,
+        serviceName: conv.product,
+        pagePath: `/orders/${encodeURIComponent(conv.orderId)}`,
+        pageUrl: `order:${conv.orderId}`,
+        pageTitle: `${conv.event} ${conv.orderId}`,
+        properties,
+      }),
+    );
+  }
+
+  rows.sort((a, b) => a.created_at.localeCompare(b.created_at) || a.event_id.localeCompare(b.event_id));
   return rows;
 }
 
@@ -268,36 +344,32 @@ export async function syncTracesToDataAnalysis(
     headers.Authorization = `Bearer ${config.dataAnalysisToken.trim()}`;
   }
 
-  const canonicalRecords = traces.map((t) => {
-    const ts = Date.parse(t.event_time);
-    return {
-      event_id: t.trace_id,
-      trace_id: t.trace_id,
-      span_id: t.trace_id.slice(0, 32),
-      parent_span_id: null,
-      session_id: t.session_id,
-      user_id: t.user_id,
-      event_type: "gtm",
-      event_name: t.event_name,
-      service_name: t.product,
-      page_path: t.landing_path,
-      page_url: t.referrer,
-      page_title: t.product,
-      status_code: "200",
-      duration_ms: 0,
-      created_at: t.event_time,
-      timestamp_ms: Number.isFinite(ts) ? ts : Date.now(),
-      properties: t.metadata_json,
-    };
-  });
+  const records = traces.map((t) => ({
+    event_id: t.event_id,
+    trace_id: t.trace_id,
+    span_id: t.span_id,
+    parent_span_id: t.parent_span_id,
+    session_id: t.session_id,
+    user_id: t.user_id,
+    event_type: t.event_type,
+    event_name: t.event_name,
+    service_name: t.service_name,
+    page_path: t.page_path,
+    page_url: t.page_url,
+    page_title: t.page_title,
+    status_code: t.status_code,
+    duration_ms: t.duration_ms,
+    created_at: t.created_at,
+    timestamp_ms: t.timestamp_ms,
+    properties: t.properties,
+  }));
 
   const payload = {
     session_id: "opc_commercial",
     dataset_name: "opc_gtm_traces",
-    records: canonicalRecords,
+    records,
     columns: [...TRACE_COLUMNS],
-    traces,
-    rows: traces,
+    traces: records,
   };
 
   const res = await fetchFn(endpoint, {

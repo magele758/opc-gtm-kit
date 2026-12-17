@@ -151,6 +151,39 @@ export interface RecordAcquisitionResult {
   opcOsSync: OpcOsSyncResult | null;
 }
 
+export type ConversionEventName = "purchased" | "refunded";
+
+export interface ConversionInput {
+  product: string;
+  customerId: string;
+  orderId: string;
+  grossMinor: number;
+  currency: string;
+  event: ConversionEventName;
+  planTier?: string;
+  at?: string;
+}
+
+export interface ConversionRecord {
+  conversionId: string;
+  product: string;
+  customerId: string;
+  orderId: string;
+  event: ConversionEventName;
+  grossMinor: number;
+  currency: string;
+  planTier: string;
+  channel: string | null;
+  campaign: string;
+  emailHash: string | null;
+  createdAt: string;
+}
+
+export interface RecordConversionResult {
+  conversion: ConversionRecord;
+  duplicate: boolean;
+}
+
 export interface WaitlistInput {
   email: string;
   product: string;
@@ -727,6 +760,25 @@ export class GtmStore {
 
       CREATE INDEX IF NOT EXISTS idx_gtm_drip_product_status
         ON gtm_drip_outbox(product, status, scheduled_at);
+
+      CREATE TABLE IF NOT EXISTS gtm_conversions (
+        conversion_id TEXT PRIMARY KEY,
+        product TEXT NOT NULL,
+        order_id TEXT NOT NULL,
+        event TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        channel TEXT,
+        campaign TEXT NOT NULL DEFAULT '',
+        plan_tier TEXT NOT NULL,
+        gross_minor INTEGER NOT NULL,
+        currency TEXT NOT NULL,
+        email_hash TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(product, order_id, event)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_gtm_conv_product
+        ON gtm_conversions(product, created_at);
     `);
   }
 
@@ -1197,6 +1249,161 @@ export class GtmStore {
     };
   }
 
+  private findCustomerAttribution(
+    product: string,
+    customerId: string,
+  ): { channel: string; campaign: string; emailHash: string | null } | null {
+    const acqSame = this.db
+      .prepare(
+        `SELECT channel, campaign FROM gtm_acquisitions
+         WHERE customer_id = ? AND product = ? AND channel != ''
+         ORDER BY created_at ASC, event_id ASC LIMIT 1`,
+      )
+      .get(customerId, product) as { channel?: string; campaign?: string } | undefined;
+    const acqAny = acqSame
+      ? acqSame
+      : (this.db
+          .prepare(
+            `SELECT channel, campaign FROM gtm_acquisitions
+             WHERE customer_id = ? AND channel != ''
+             ORDER BY created_at ASC, event_id ASC LIMIT 1`,
+          )
+          .get(customerId) as { channel?: string; campaign?: string } | undefined);
+
+    const wlSame = this.db
+      .prepare(
+        `SELECT channel, campaign, email_hash FROM gtm_waitlist
+         WHERE customer_id = ? AND product = ?
+         ORDER BY created_at ASC, waitlist_id ASC LIMIT 1`,
+      )
+      .get(customerId, product) as
+      | { channel?: string; campaign?: string; email_hash?: string }
+      | undefined;
+    const wlAny = wlSame
+      ? wlSame
+      : (this.db
+          .prepare(
+            `SELECT channel, campaign, email_hash FROM gtm_waitlist
+             WHERE customer_id = ?
+             ORDER BY created_at ASC, waitlist_id ASC LIMIT 1`,
+          )
+          .get(customerId) as
+          | { channel?: string; campaign?: string; email_hash?: string }
+          | undefined);
+
+    const channel =
+      (typeof acqAny?.channel === "string" && acqAny.channel.length > 0
+        ? acqAny.channel
+        : undefined) ??
+      (typeof wlAny?.channel === "string" && wlAny.channel.length > 0
+        ? wlAny.channel
+        : undefined);
+    if (!channel && !wlAny) return null;
+
+    return {
+      channel: channel ?? "",
+      campaign: String(acqAny?.campaign ?? wlAny?.campaign ?? ""),
+      emailHash:
+        typeof wlAny?.email_hash === "string" && wlAny.email_hash.length > 0
+          ? wlAny.email_hash
+          : null,
+    };
+  }
+
+  private mapConversionRow(row: Record<string, unknown>): ConversionRecord {
+    const event = String(row.event) === "refunded" ? "refunded" : "purchased";
+    return {
+      conversionId: String(row.conversion_id),
+      product: String(row.product),
+      customerId: String(row.customer_id),
+      orderId: String(row.order_id),
+      event,
+      grossMinor: Number(row.gross_minor),
+      currency: String(row.currency),
+      planTier: String(row.plan_tier),
+      channel: row.channel == null || String(row.channel).length === 0 ? null : String(row.channel),
+      campaign: String(row.campaign ?? ""),
+      emailHash: row.email_hash == null ? null : String(row.email_hash),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  async recordConversion(input: ConversionInput): Promise<RecordConversionResult> {
+    const product = input.product.trim();
+    const customerId = input.customerId.trim();
+    const orderId = input.orderId.trim();
+    const currency = input.currency.trim().toUpperCase();
+    const event = input.event;
+    if (!product) throw new Error("recordConversion requires non-empty product");
+    if (!customerId) throw new Error("recordConversion requires non-empty customerId");
+    if (!orderId) throw new Error("recordConversion requires non-empty orderId");
+    if (event !== "purchased" && event !== "refunded") {
+      throw new Error('recordConversion event must be "purchased" or "refunded"');
+    }
+    if (typeof input.grossMinor !== "number" || !Number.isFinite(input.grossMinor)) {
+      throw new Error("recordConversion requires a finite grossMinor");
+    }
+    if (!currency) throw new Error("recordConversion requires non-empty currency");
+
+    const planTier =
+      input.planTier && input.planTier.trim().length > 0 ? input.planTier.trim() : "pro";
+    const createdAt =
+      input.at && input.at.trim().length > 0 ? input.at.trim() : new Date().toISOString();
+    const attribution = this.findCustomerAttribution(product, customerId);
+    const conversionId = `cvt_${createHash("sha256")
+      .update(`${product}\0${orderId}\0${event}`)
+      .digest("hex")
+      .slice(0, 24)}`;
+
+    const info = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO gtm_conversions (
+          conversion_id, product, order_id, event, customer_id, channel, campaign,
+          plan_tier, gross_minor, currency, email_hash, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        conversionId,
+        product,
+        orderId,
+        event,
+        customerId,
+        attribution?.channel ?? null,
+        attribution?.campaign ?? "",
+        planTier,
+        input.grossMinor,
+        currency,
+        attribution?.emailHash ?? null,
+        createdAt,
+      );
+
+    const row = this.db
+      .prepare(
+        `SELECT * FROM gtm_conversions WHERE product = ? AND order_id = ? AND event = ?`,
+      )
+      .get(product, orderId, event) as Record<string, unknown> | undefined;
+    if (!row) {
+      throw new Error(`Failed to read conversion "${product}/${orderId}/${event}" after insert`);
+    }
+
+    return {
+      conversion: this.mapConversionRow(row),
+      duplicate: Number(info.changes) === 0,
+    };
+  }
+
+  listConversions(product?: string): ConversionRecord[] {
+    let sql = `SELECT * FROM gtm_conversions`;
+    const params: string[] = [];
+    if (product && product.trim()) {
+      sql += ` WHERE product = ?`;
+      params.push(product.trim());
+    }
+    sql += ` ORDER BY created_at ASC, conversion_id ASC`;
+    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapConversionRow(row));
+  }
+
   close(): void {
     this.db.close();
   }
@@ -1232,6 +1439,14 @@ export async function recordAcquisition(
     autoSyncOpcOs: options?.autoSyncOpcOs,
     opcOsConfig: options?.opcOsConfig,
   });
+}
+
+export async function recordConversion(
+  input: ConversionInput,
+  options?: { store?: GtmStore },
+): Promise<RecordConversionResult> {
+  const store = options?.store ?? getDefaultStore();
+  return store.recordConversion(input);
 }
 
 export async function joinWaitlist(
