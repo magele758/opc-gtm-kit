@@ -30,6 +30,8 @@ export interface DoctorOptions {
   dbPath?: string;
   manifestsDir?: string;
   licenseFile?: string;
+  repoRoot?: string;
+  baseDir?: string;
 }
 
 export interface DoctorReport {
@@ -214,9 +216,10 @@ export function runDoctor(options?: DoctorOptions): DoctorReport {
       }
       repoMatrix = raw as RepoLicenseInput[];
     } else {
-      repoMatrix = options?.manifestsDir
-        ? getDefaultRepoLicenseMatrix(options.manifestsDir)
-        : getDefaultRepoLicenseMatrix();
+      repoMatrix = getDefaultRepoLicenseMatrix(options?.manifestsDir, {
+        repoRoot: options?.repoRoot,
+        baseDir: options?.baseDir,
+      });
     }
 
     const licenseReport = auditLicenseMatrix(repoMatrix);
@@ -506,6 +509,8 @@ export async function runCli(
         options: {
           file: { type: "string", short: "f" },
           json: { type: "boolean" },
+          "repo-root": { type: "string" },
+          "base-dir": { type: "string" },
         },
         strict: false,
       });
@@ -518,7 +523,12 @@ export async function runCli(
         }
         repos = raw as RepoLicenseInput[];
       } else {
-        repos = getDefaultRepoLicenseMatrix();
+        repos = getDefaultRepoLicenseMatrix(undefined, {
+          repoRoot:
+            typeof values["repo-root"] === "string" ? values["repo-root"] : undefined,
+          baseDir:
+            typeof values["base-dir"] === "string" ? values["base-dir"] : undefined,
+        });
       }
 
       const report = auditLicenseMatrix(repos);
@@ -816,6 +826,8 @@ export async function runCli(
           db: { type: "string" },
           "manifests-dir": { type: "string" },
           "license-file": { type: "string" },
+          "repo-root": { type: "string" },
+          "base-dir": { type: "string" },
         },
         strict: false,
       });
@@ -835,10 +847,20 @@ export async function runCli(
           values["license-file"].trim()
             ? resolve(values["license-file"].trim())
             : undefined,
+        repoRoot:
+          typeof values["repo-root"] === "string" && values["repo-root"].trim()
+            ? resolve(values["repo-root"].trim())
+            : undefined,
+        baseDir:
+          typeof values["base-dir"] === "string" && values["base-dir"].trim()
+            ? resolve(values["base-dir"].trim())
+            : undefined,
       });
 
       io.stdout(JSON.stringify(report, null, 2));
-      return report.ok ? 0 : 1;
+      if (report.ok) return 0;
+      if (report.warnings.some((w) => w.includes("license_file_missing"))) return 2;
+      return 1;
     }
 
     io.stderr(`Unknown command "${command}". Run "opc-gtm --help" for usage.`);

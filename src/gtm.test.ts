@@ -32,6 +32,7 @@ import {
   renderRobotsTxt,
   renderSitemapXml,
   repurposeContent,
+  syncTracesToDataAnalysis,
   TRACE_COLUMNS,
   validateManifest,
 } from "./index.ts";
@@ -1133,8 +1134,238 @@ describe("opc-gtm-kit — CLI Doctor, Manifest, License, UTM & SEO HTML Sanity E
           }),
         /pricing\.tiers/,
       );
+      assert.throws(
+        () =>
+          validateManifest({
+            ...baseManifest,
+            licenseFiles: ["../secrets/LICENSE"],
+          }),
+        /licenseFiles/,
+      );
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+const CANONICAL_TRACE_COLUMNS = [
+  "event_id",
+  "trace_id",
+  "span_id",
+  "parent_span_id",
+  "session_id",
+  "user_id",
+  "event_type",
+  "event_name",
+  "service_name",
+  "page_path",
+  "page_url",
+  "page_title",
+  "status_code",
+  "duration_ms",
+  "created_at",
+  "timestamp_ms",
+  "properties",
+] as const;
+
+describe("opc-gtm-kit — real license declarations and paid conversion traces", () => {
+  it("reads AGPL from package.json on the default audit and fails doctor when the declaration is missing", async () => {
+    const agplDir = mkdtempSync(join(tmpdir(), "opc-gtm-agpl-"));
+    const missingDir = mkdtempSync(join(tmpdir(), "opc-gtm-nolic-"));
+    const dbFile = join(missingDir, "doctor.db");
+    writeFileSync(
+      join(agplDir, "package.json"),
+      JSON.stringify({ name: "agpl-fixture", license: "AGPL-3.0-only" }),
+      "utf8",
+    );
+
+    try {
+      const agplReport = auditLicenseMatrix(
+        getDefaultRepoLicenseMatrix(undefined, { repoRoot: agplDir }),
+      );
+      assert.ok(agplReport.criticalCount >= 1);
+      const infra = agplReport.findings.find((f) => f.role === "internal_infra");
+      assert.ok(infra);
+      assert.equal(infra.spdx, "AGPL-3.0-only");
+      assert.notEqual(infra.status, "pass");
+
+      const logs: string[] = [];
+      const doctorCode = await runCli(
+        ["doctor", "--db", dbFile, "--repo-root", missingDir],
+        { stdout: (m) => logs.push(m), stderr: () => {} },
+      );
+      assert.equal(doctorCode, 2);
+      const report = JSON.parse(logs.at(-1)!) as DoctorReport;
+      assert.equal(report.ok, false);
+      assert.equal(report.licenseAuditOk, false);
+      assert.ok(report.warnings.some((w) => w.includes("license_file_missing")));
+
+      const missingAudit = auditLicenseMatrix(
+        getDefaultRepoLicenseMatrix(undefined, { repoRoot: missingDir }),
+      );
+      assert.equal(missingAudit.ok, false);
+      assert.ok(
+        missingAudit.findings.some((f) => f.issues.includes("license_file_missing")),
+      );
+    } finally {
+      rmSync(agplDir, { recursive: true, force: true });
+      rmSync(missingDir, { recursive: true, force: true });
+    }
+  });
+
+  it("locks TRACE_COLUMNS to the 17-column commerce span and aligns sync records", async () => {
+    assert.equal(JSON.stringify(TRACE_COLUMNS), JSON.stringify(CANONICAL_TRACE_COLUMNS));
+
+    const store = createGtmStore({ dbPath: ":memory:" });
+    try {
+      await store.recordAcquisition({
+        eventId: "acq_contract_1",
+        product: "PageLens",
+        customerId: "cust_contract",
+        channel: "x",
+        campaign: "contract",
+        at: "2026-12-01T00:00:00.000Z",
+      });
+      let captured: { columns?: string[]; records?: Array<Record<string, unknown>> } | null =
+        null;
+      const syncResult = await syncTracesToDataAnalysis({
+        dataAnalysisUrl: "http://127.0.0.1:9",
+        store,
+        fetchImpl: async (_url, init) => {
+          captured = JSON.parse(String(init?.body)) as {
+            columns?: string[];
+            records?: Array<Record<string, unknown>>;
+          };
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      assert.deepEqual(syncResult.columns, [...TRACE_COLUMNS]);
+      assert.ok(captured);
+      assert.deepEqual(captured.columns, [...TRACE_COLUMNS]);
+      assert.ok(captured.records && captured.records.length > 0);
+      for (const rec of captured.records) {
+        assert.deepEqual(Object.keys(rec), [...TRACE_COLUMNS]);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  it("records USD purchase and refund revenue, ignores duplicate posts, and keeps JPY unconverted", async () => {
+    const gtmHandle = createGtmServer({
+      port: 0,
+      host: "127.0.0.1",
+      dbPath: ":memory:",
+    });
+    const { baseUrl } = await gtmHandle.start();
+
+    try {
+      const acquireRes = await fetch(`${baseUrl}/api/v1/utm/acquire`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          eventId: "acq_pay_1",
+          product: "PageLens",
+          customerId: "cust_pay",
+          channel: "x",
+          campaign: "launch_paid",
+        }),
+      });
+      assert.equal(acquireRes.status, 200);
+
+      const purchasedBody = {
+        product: "PageLens",
+        customerId: "cust_pay",
+        orderId: "ord_usd",
+        grossMinor: 4900,
+        currency: "USD",
+        event: "purchased",
+      };
+      const first = await fetch(`${baseUrl}/api/v1/utm/convert`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(purchasedBody),
+      });
+      assert.equal(first.status, 200);
+      const firstJson = (await first.json()) as { ok: boolean; duplicate: boolean };
+      assert.equal(firstJson.ok, true);
+      assert.equal(firstJson.duplicate, false);
+
+      const second = await fetch(`${baseUrl}/api/v1/utm/convert`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(purchasedBody),
+      });
+      assert.equal(second.status, 200);
+      assert.equal(((await second.json()) as { duplicate: boolean }).duplicate, true);
+
+      const refund = await fetch(`${baseUrl}/api/v1/utm/convert`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...purchasedBody, event: "refunded" }),
+      });
+      assert.equal(refund.status, 200);
+      assert.equal(((await refund.json()) as { duplicate: boolean }).duplicate, false);
+
+      const jpy = await fetch(`${baseUrl}/api/v1/utm/convert`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          product: "PageLens",
+          customerId: "cust_jpy",
+          orderId: "ord_jpy",
+          grossMinor: 4900,
+          currency: "JPY",
+          event: "purchased",
+        }),
+      });
+      assert.equal(jpy.status, 200);
+
+      const summary = (await (
+        await fetch(`${baseUrl}/api/v1/summary?product=PageLens`)
+      ).json()) as { summary: { totalAcquisitions: number } };
+      assert.equal(summary.summary.totalAcquisitions, 1);
+
+      const exported = (await (
+        await fetch(`${baseUrl}/api/v1/export/traces?product=PageLens`)
+      ).json()) as {
+        columns: string[];
+        traces: Array<{ event_name: string; properties: string }>;
+      };
+      assert.deepEqual(exported.columns, [...TRACE_COLUMNS]);
+
+      const propsOf = (row: { properties: string }) =>
+        JSON.parse(row.properties) as {
+          revenue_usd: number | null;
+          gross_minor?: number;
+          currency?: string;
+          channel?: string | null;
+          plan_tier?: string;
+          order_id?: string;
+        };
+
+      const purchased = exported.traces.filter((row) => row.event_name === "purchased");
+      assert.equal(purchased.length, 2);
+      const usd = purchased.find((row) => propsOf(row).order_id === "ord_usd");
+      assert.ok(usd);
+      assert.equal(usd.event_name, "purchased");
+      assert.equal(propsOf(usd).revenue_usd, 49);
+      assert.equal(propsOf(usd).plan_tier, "pro");
+      assert.equal(propsOf(usd).channel, "x");
+      assert.equal(propsOf(usd).gross_minor, 4900);
+
+      const refunds = exported.traces.filter((row) => row.event_name === "refunded");
+      assert.equal(refunds.length, 1);
+      assert.equal(propsOf(refunds[0]!).revenue_usd, -49);
+
+      const yen = purchased.find((row) => propsOf(row).currency === "JPY");
+      assert.ok(yen);
+      assert.equal(propsOf(yen).revenue_usd, null);
+      assert.equal(propsOf(yen).gross_minor, 4900);
+      assert.equal(propsOf(yen).currency, "JPY");
+      assert.equal(propsOf(yen).channel, null);
+    } finally {
+      await gtmHandle.stop();
     }
   });
 });
